@@ -118,6 +118,20 @@ _log() {
   [ "$(_classify 1 0)" = "error" ]
 }
 
+@test "classify: a driver SIGTERMed from outside the run is 'killed'" {
+  # Another run's agent ran `pkill -f "<pattern>" -n`; BSD pkill took the -n
+  # for a pattern and SIGTERMed this run's `ralph-setup.sh … -n 20` driver.
+  _log \
+    '[21:51:32] 🟢 SHELL pnpm webapp:typecheck 2>&1 | head -10 → exit 0' \
+    '[21:51:33] ⚡ LOOP 5 caught SIGTERM — reaping the agent pipeline'
+  [ "$(_classify 143 0)" = "killed" ]
+}
+
+@test "classify: rc=143 with no marker is still 'killed'" {
+  _log '[21:51:32] 🟢 SHELL ls → exit 0'
+  [ "$(_classify 143 0)" = "killed" ]
+}
+
 @test "classify: a missing activity.log does not crash" {
   rm -f "$ralph_dir/activity.log"
   [ "$(_classify 0 0)" = "complete" ]
@@ -163,6 +177,30 @@ _log() {
 
   [ "$status" -eq 1 ]
   grep -q "SUPERVISOR: GUTTER" "$ralph_dir/activity.log"
+}
+
+@test "supervisor auto-resumes once after a SIGTERM from outside the run" {
+  local first="$MOCK_WORKSPACE/first-run" cmd b64
+  cmd="if [ -f '$first' ]; then printf '[10:00:00] LOOP 1 END — ✅ COMPLETE\n' >>'$ralph_dir/activity.log'; else touch '$first'; kill -TERM \$\$; fi"
+  b64=$(printf '%s' "$cmd" | base64 | tr -d '\n')
+
+  run env RALPH_SUPERVISE_NOTIFY=0 RALPH_SUPERVISE_RESUME_DELAY=0 bash "$SUPERVISE_SCRIPT" "$MOCK_WORKSPACE" test-session "$b64"
+
+  [ "$status" -eq 0 ]
+  grep -q "SUPERVISOR: run ended on a SIGTERM from outside the run (rc=143) — auto-resuming (attempt 1/1)" "$ralph_dir/activity.log"
+  grep -q "SUPERVISOR: run COMPLETE" "$ralph_dir/activity.log"
+}
+
+@test "supervisor surfaces a second outside SIGTERM instead of resuming again" {
+  local cmd b64
+  cmd='kill -TERM $$'
+  b64=$(printf '%s' "$cmd" | base64 | tr -d '\n')
+
+  run env RALPH_SUPERVISE_NOTIFY=0 RALPH_SUPERVISE_RESUME_DELAY=0 bash "$SUPERVISE_SCRIPT" "$MOCK_WORKSPACE" test-session "$b64"
+
+  [ "$status" -eq 143 ]
+  [ "$(grep -c 'auto-resuming' "$ralph_dir/activity.log")" -eq 1 ]
+  grep -q "SUPERVISOR: run ended on a SIGTERM from outside the run (rc=143) — needs attention (already auto-resumed 1×)" "$ralph_dir/activity.log"
 }
 
 @test "supervisor rejects an undecodable command with exit 64" {

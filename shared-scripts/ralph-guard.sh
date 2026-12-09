@@ -11,6 +11,8 @@
 #   - Command-policy enforcement (Bash: .ralph/command-policy —
 #     gates/rewrite/deny/wrap/protect)
 #   - State-tampering denial (Bash: rm -rf .ralph/, edits to state paths)
+#   - Cross-run kill refusal (Bash: a pkill, killall, or pgrep-fed kill not
+#     confined to this worktree, or with an option after its pattern)
 #   - Forbidden-path denial (Write/Edit/MultiEdit: .ralph/gates/*, state dir)
 #   - Tranche-close refusal (Write/Edit/MultiEdit: ticking a close task while a
 #     criterion in the run plan has no test, or a missing test file)
@@ -1076,6 +1078,304 @@ _deny_ralph_deletion() {
   return 0
 }
 
+# Several Ralph runs share one machine, and each run's loop driver, parser and
+# servers are ordinary processes of the same user. A pkill, killall, or a kill
+# fed by pgrep, that is not confined to this worktree signals the other runs'
+# processes too. Prints `<kind>\037<tool>\037<detail>\037<invocation>` for the
+# first invocation refused, where kind is:
+#   killall     — killall matches by process name, never by worktree
+#   late-option — an option after the pattern; BSD pkill/pgrep stop reading
+#                 options at the first pattern, so `pkill -f x -n` also kills
+#                 every process whose command line contains `-n`
+#   broad       — a pkill pattern (or a pgrep pattern whose pids the command
+#                 kills) that names no path under this worktree, or none at all
+# A pattern is confined when it names a path under the worktree: the worktree
+# followed by `/<name>` (the worktree alone matches this run's own driver and
+# supervisor; a sibling `<worktree>.other` is not under it). $PWD, $(pwd),
+# $HOME and variables assigned in the same command are resolved first.
+# -F <pidfile>, -P <ppid> (but not -P 1), -g and -s confine a pkill too.
+#
+# An invocation is a pkill/pgrep/killall word where the shell runs a command:
+# first in its command, behind sudo/env/timeout-style wrappers, assignments
+# and options, inside $( ) or backticks, or as the script of `sh -c`. A mention
+# inside an argument (`grep "pkill …"`, a commit message) is not one.
+read -r -d '' _KILL_SCAN_AWK <<'AWK' || true
+function boundary(c) { return c == "" || c ~ /[ \t\n;&|(){}`"']/ }
+# The word ending at j; its start goes to wb_start.
+function word_before(j,    k) {
+  k = j
+  while (k >= 1 && substr(s, k, 1) !~ /[ \t\n;&|(`"']/) k--
+  wb_start = k + 1
+  return substr(s, k + 1, j - k)
+}
+function skip_blank_back(j) {
+  while (j >= 1 && substr(s, j, 1) ~ /[ \t]/) j--
+  return j
+}
+function at_command(q,    j, c, w) {
+  j = q - 1
+  while (1) {
+    j = skip_blank_back(j)
+    if (j < 1) return 1
+    c = substr(s, j, 1)
+    if (c ~ /[;&|({`\n]/) return 1
+    if (c == "\"" || c == "'") {
+      j = skip_blank_back(j - 1)
+      if (j < 1) return 0
+      w = word_before(j)
+      if (w == "eval") return 1
+      if (w !~ /^-[A-Za-z]*c$/) return 0
+      j = skip_blank_back(wb_start - 1)
+      if (j < 1) return 0
+      w = word_before(j)
+      sub(/.*\//, "", w)
+      return w ~ /^(ba|z|da|k)?sh$/
+    }
+    w = word_before(j)
+    if (w ~ /^(then|do|else|elif|if|while|until|!)$/) return 1
+    if (w !~ /^(sudo|exec|command|builtin|nohup|time|xargs|env|nice|timeout|eval)$/ &&
+      w !~ /^[A-Za-z_][A-Za-z0-9_]*=/ && w !~ /^-/ && w !~ /^[0-9]+[smhd]?$/) return 0
+    j = wb_start - 1
+  }
+}
+function read_subst(i,    d, c, j) {
+  d = 0
+  for (j = i + 1; j <= n; j++) {
+    c = substr(s, j, 1)
+    if (c == "(") d++
+    else if (c == ")" && --d == 0) break
+  }
+  sb = substr(s, i, j - i + 1)
+  return j + 1
+}
+function read_dq(i,    c) {
+  dq = ""
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c == "\"") return i + 1
+    if (c == "\\" && substr(s, i + 1, 1) ~ /["\\$`]/) { dq = dq substr(s, i + 1, 1); i += 2; continue }
+    if (c == "$" && substr(s, i + 1, 1) == "(") { i = read_subst(i); dq = dq sb; continue }
+    dq = dq c
+    i++
+  }
+  return i
+}
+function skip_redirect(i) {
+  while (substr(s, i, 1) ~ /[0-9]/) i++
+  while (substr(s, i, 1) ~ /[<>]/) i++
+  if (substr(s, i, 1) == "&") {
+    i++
+    while (substr(s, i, 1) ~ /[0-9-]/) i++
+    return i
+  }
+  while (substr(s, i, 1) ~ /[ \t]/) i++
+  while (i <= n && substr(s, i, 1) !~ /[ \t\n;&|)`<>]/) i++
+  return i
+}
+# The words from i to the end of the command, quotes removed, redirections
+# skipped, into arg[1..na]; rd_end is where the command ends.
+function read_args(i,    c, w, k) {
+  na = 0
+  while (i <= n) {
+    c = substr(s, i, 1)
+    if (c == "\\" && substr(s, i + 1, 1) == "\n") { i += 2; continue }
+    if (c == " " || c == "\t") { i++; continue }
+    if (c == "&" && substr(s, i + 1, 1) == ">") { i = skip_redirect(i + 1); continue }
+    if (c ~ /[\n;&|)`]/) break
+    if (c ~ /[<>]/ || substr(s, i, 4) ~ /^[0-9]+[<>]/) { i = skip_redirect(i); continue }
+    w = ""
+    while (i <= n) {
+      c = substr(s, i, 1)
+      if (c ~ /[ \t\n;&|)`<>]/) break
+      if (c == "\\") { w = w substr(s, i + 1, 1); i += 2; continue }
+      if (c == "'") {
+        k = index(substr(s, i + 1), "'")
+        if (!k) { w = w substr(s, i + 1); i = n + 1; break }
+        w = w substr(s, i + 1, k - 1)
+        i += k + 1
+        continue
+      }
+      if (c == "\"") { i = read_dq(i + 1); w = w dq; continue }
+      if (c == "$" && substr(s, i + 1, 1) == "(") { i = read_subst(i); w = w sb; continue }
+      w = w c
+      i++
+    }
+    arg[++na] = w
+  }
+  rd_end = i
+}
+function repl(t, from, to,    out, p) {
+  out = ""
+  while ((p = index(t, from)) > 0) {
+    out = out substr(t, 1, p - 1) to
+    t = substr(t, p + length(from))
+  }
+  return out t
+}
+# $name where the next character ends the name.
+function repl_var(t, name, to,    out, p, after) {
+  out = ""
+  while ((p = index(t, "$" name)) > 0) {
+    after = p + 1 + length(name)
+    if (substr(t, after, 1) ~ /[A-Za-z0-9_]/) out = out substr(t, 1, after - 1)
+    else out = out substr(t, 1, p - 1) to
+    t = substr(t, after)
+  }
+  return out t
+}
+function resolve_known(t) {
+  t = repl(t, "$(pwd -P)", WS)
+  t = repl(t, "$(pwd -L)", WS)
+  t = repl(t, "$(pwd)", WS)
+  t = repl(t, "`pwd`", WS)
+  t = repl(t, "${PWD}", WS)
+  t = repl_var(t, "PWD", WS)
+  t = repl(t, "${HOME}", HOME)
+  return repl_var(t, "HOME", HOME)
+}
+function collect_vars(    t, name, rest, c, k) {
+  t = s
+  while (match(t, /(^|[^A-Za-z0-9_$])[A-Za-z_][A-Za-z0-9_]*=/)) {
+    name = substr(t, RSTART, RLENGTH - 1)
+    sub(/^[^A-Za-z_]/, "", name)
+    rest = substr(t, RSTART + RLENGTH)
+    c = substr(rest, 1, 1)
+    if (c == "\"" || c == "'") {
+      k = index(substr(rest, 2), c)
+      VAR[name] = resolve_known(k ? substr(rest, 2, k - 1) : substr(rest, 2))
+    } else {
+      match(rest, /^[^ \t\n;&|`]*/)
+      VAR[name] = resolve_known(substr(rest, 1, RLENGTH))
+    }
+    t = rest
+  }
+}
+function resolve(t,    name) {
+  t = resolve_known(t)
+  for (name in VAR) {
+    t = repl(t, "${" name "}", VAR[name])
+    t = repl_var(t, name, VAR[name])
+  }
+  gsub(/\\/, "", t)
+  return t
+}
+function under(t, w,    off, p) {
+  if (w == "") return 0
+  off = 0
+  while ((p = index(substr(t, off + 1), w)) > 0) {
+    if (substr(t, off + p + length(w)) ~ /^\/\.?[A-Za-z0-9_@~-]/) return 1
+    off += p
+  }
+  return 0
+}
+function is_signal(w) {
+  return w ~ /^-[0-9]+$/ ||
+    w ~ /^-(SIG)?(HUP|INT|QUIT|ILL|TRAP|ABRT|EMT|FPE|KILL|BUS|SEGV|SYS|PIPE|ALRM|TERM|URG|STOP|TSTP|CONT|CHLD|TTIN|TTOU|IO|XCPU|XFSZ|VTALRM|PROF|WINCH|INFO|USR1|USR2)$/
+}
+function refuse(kind, v, detail,    raw) {
+  raw = RAW[v]
+  gsub(/[\t\n]+/, " ", raw)
+  sub(/[ ]+$/, "", raw)
+  gsub(/[\t\n]+/, " ", detail)
+  printf "%s\037%s\037%s\037%s\n", kind, TOOL[v], detail, raw
+  return 1
+}
+# The value an option takes: the rest of its word, or the next word.
+function opt_value(v, w, j) {
+  if (j < length(w)) return substr(w, j + 1)
+  return A[v, ++k]
+}
+function judge(v,    tool, w, j, ch, val, name, scoped, np, late, done) {
+  tool = TOOL[v]
+  if (tool == "killall") return refuse("killall", v, "")
+  scoped = np = done = 0
+  late = ""
+  for (k = 1; k <= NA[v]; k++) {
+    w = A[v, k]
+    if (!done && w == "--") { done = 1; continue }
+    if (done || w !~ /^-./) { pat[++np] = w; continue }
+    if (np) { late = w; break }
+    if (k == 1 && tool == "pkill" && is_signal(w)) continue
+    if (w ~ /^--/) {
+      name = w
+      val = ""
+      if (w ~ /=/) { val = substr(w, index(w, "=") + 1); sub(/=.*/, "", name) }
+      else if (name ~ /^--(signal|ns|nslist|session|pgroup|group|parent|terminal|euid|uid|pidfile|delimiter|runstates|env|cgroup)$/) val = A[v, ++k]
+      if (name ~ /^--(parent|pidfile|pgroup|session)$/ && !(name == "--parent" && val ~ /(^|,)1(,|$)/)) scoped = 1
+      continue
+    }
+    for (j = 2; j <= length(w); j++) {
+      ch = substr(w, j, 1)
+      if (!index("FGJMNPUcdgjrstu", ch)) continue
+      val = opt_value(v, w, j)
+      if (index("FPgs", ch) && !(ch == "P" && val ~ /(^|,)1(,|$)/)) scoped = 1
+      break
+    }
+  }
+  if (late != "") return refuse("late-option", v, late)
+  if (scoped || (tool == "pgrep" && !kills)) return 0
+  if (!np) return refuse("broad", v, "")
+  for (j = 1; j <= np; j++)
+    if (!under(resolve(pat[j]), WS) && !under(resolve(pat[j]), WSR)) return refuse("broad", v, pat[j])
+  return 0
+}
+BEGIN {
+  s = ENVIRON["_RALPH_CMD"]
+  WS = ENVIRON["_RALPH_WS"]
+  WSR = ENVIRON["_RALPH_WS_REAL"]
+  HOME = ENVIRON["HOME"]
+  n = length(s)
+  off = 0
+  while (match(substr(s, off + 1), /killall|pkill|pgrep|kill/)) {
+    p = off + RSTART
+    e = p + RLENGTH
+    off = e - 1
+    tool = substr(s, p, RLENGTH)
+    if (!boundary(substr(s, e, 1))) continue
+    q = p
+    if (substr(s, p - 1, 1) == "/")
+      while (q > 1 && substr(s, q - 1, 1) ~ /[A-Za-z0-9_.\/~-]/) q--
+    if (q > 1 && !boundary(substr(s, q - 1, 1))) continue
+    if (!at_command(q)) continue
+    if (tool == "kill") { kills = 1; continue }
+    read_args(e)
+    TOOL[++nv] = tool
+    NA[nv] = na
+    for (k = 1; k <= na; k++) A[nv, k] = arg[k]
+    RAW[nv] = substr(s, q, rd_end - q)
+  }
+  collect_vars()
+  for (v = 1; v <= nv; v++) if (judge(v)) exit
+}
+AWK
+
+_deny_cross_run_kill() {
+  local cmd="$1"
+  case "$cmd" in *pkill* | *pgrep* | *killall*) ;; *) return 0 ;; esac
+  local ws_real verdict kind tool detail inv
+  ws_real=$(cd "$WORKSPACE" 2>/dev/null && pwd -P) || ws_real="$WORKSPACE"
+  verdict=$(_RALPH_CMD="$cmd" _RALPH_WS="$WORKSPACE" _RALPH_WS_REAL="$ws_real" \
+    LC_ALL=C awk "$_KILL_SCAN_AWK" </dev/null) || verdict=""
+  [[ -n "$verdict" ]] || return 0
+  IFS=$'\037' read -r kind tool detail inv <<<"$verdict"
+  local others="other Ralph runs on this machine (their servers, loop drivers and parsers)"
+  local confine="Kill only what this run started: the pid you saved from \$! (kill \"\$pid\"), the listener on this run's own port (lsof -ti tcp:<port> -sTCP:LISTEN), or pkill -f \"$WORKSPACE/<path>\", which matches only a process started with that absolute path. -P <ppid> and -F <pidfile> also confine pkill."
+  case "$kind" in
+    killall)
+      _block "'$inv' is refused: killall matches by process name, so it signals every process of that name, ${others} included. $confine"
+      ;;
+    late-option)
+      _block "'$inv' is refused: $tool reads options only before the pattern, so '$detail' becomes a second pattern that matches every process whose command line contains '$detail', ${others} included. Put every option before the pattern: $tool $detail … <pattern>."
+      ;;
+    *)
+      local what="the pattern '$detail' does not name a path under this worktree ($WORKSPACE/…)"
+      [[ -n "$detail" ]] || what="it names no pattern under this worktree and no -P/-F scope"
+      [[ "$tool" != "pgrep" ]] || what="this command kills the pids pgrep finds, and $what"
+      _block "'$inv' is refused: $what, so it can match ${others}. $confine"
+      ;;
+  esac
+}
+
 _guard_bash() {
   local cmd="$TOOL_INPUT_CMD"
   [[ -z "$cmd" ]] && return 0
@@ -1083,6 +1383,8 @@ _guard_bash() {
   # --- State-tampering denial ---
   # Block attempts to delete or manipulate .ralph/ state
   _deny_ralph_deletion "$cmd"
+  # --- Cross-run process kills ---
+  _deny_cross_run_kill "$cmd"
   # Block hand-forging gate breadcrumbs. gate-run.sh is the only writer of
   # .ralph/gates/*-latest.{exit,cmd,log,summary}; the completion guard trusts
   # those files. An agent that can't locate gate-run.sh must not reconstruct

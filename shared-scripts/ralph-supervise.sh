@@ -27,6 +27,11 @@
 # It is agnostic to what the run is doing: no ticket, spec, or tracker
 # knowledge, only the loop driver's own markers in .ralph/.
 #
+# A driver that exits 143 died of a SIGTERM from outside the run: the run never
+# signals its own driver, and an operator stops a run with the stop-requested
+# breadcrumb or by ending its tmux session. That is mechanically recoverable,
+# so it shares the auto-resume budget with the recoverable gutters.
+#
 # Usage:
 #   ralph-supervise.sh <workspace> <session> <base64-command>
 #     <workspace>       worktree root (holds .ralph/)
@@ -38,6 +43,7 @@
 #   RALPH_SUPERVISE_MAX_RESUMES   default 1   — auto-resumes for a mechanical halt (0 = notify-only)
 #   RALPH_SUPERVISE_RECOVERABLE   default "concurrent-writer" — reason slugs (space/comma) that auto-resume
 #   RALPH_SUPERVISE_NOTIFY        default 1   — 0 disables desktop notifications
+#   RALPH_SUPERVISE_RESUME_DELAY  default 3   — seconds to wait before an auto-resume
 set -u
 
 workspace="${1:?supervisor: workspace required}"
@@ -48,6 +54,7 @@ ralph_dir="$workspace/.ralph"
 max_resumes="${RALPH_SUPERVISE_MAX_RESUMES:-1}"
 recoverable="${RALPH_SUPERVISE_RECOVERABLE:-concurrent-writer}"
 notify_enabled="${RALPH_SUPERVISE_NOTIFY:-1}"
+resume_delay="${RALPH_SUPERVISE_RESUME_DELAY:-3}"
 
 # Portable base64 decode (GNU: -d, BSD/macOS: -D).
 _b64_decode() {
@@ -109,7 +116,7 @@ _STALL_RE="${_TS_RE}RALPH STOP — 🚨 STALL"
 _GUTTER_RE="${_TS_RE}(LOOP .* END — 🚨 GUTTER|RALPH STOP — 🚨)"
 
 # Classify the just-ended run from its exit code + the tail of activity.log.
-# Echoes one of: complete | stopped | gutter | stall | error
+# Echoes one of: complete | stopped | gutter | stall | killed | error
 #
 # $2 is the log line count captured *before* the run started: classification
 # reads only lines appended since then. Without that fence a resume whose inner
@@ -130,7 +137,12 @@ _classify() {
     fi
     return
   fi
-  # rc != 0 — the run ended on a terminal gutter or stall.
+  # 143 = 128 + SIGTERM: the driver itself was signalled, whatever it logged.
+  if [[ "$rc" -eq 143 ]]; then
+    echo killed
+    return
+  fi
+  # Any other rc != 0 — the run ended on a terminal gutter or stall.
   if grep -qE "$_STALL_RE" <<<"$recent"; then
     echo stall
   elif grep -qE "$_GUTTER_RE" <<<"$recent"; then
@@ -193,12 +205,24 @@ while :; do
         resumes=$((resumes + 1))
         _breadcrumb "GUTTER (${reason}) is mechanically recoverable — auto-resuming (attempt $resumes/$max_resumes)"
         _notify "🐛 Ralph $session ♻️" "Gutter ($reason) — auto-resuming ($resumes/$max_resumes)."
-        sleep 3
+        sleep "$resume_delay"
         continue
       fi
       _breadcrumb "GUTTER (${reason:-unclassified}) — needs attention$([[ $resumes -gt 0 ]] && echo " (already auto-resumed ${resumes}×)")"
       _notify "🐛 Ralph $session 🚨" "Gutter${reason:+ ($reason)} — needs you. Worktree: $workspace"
       exit 1
+      ;;
+    killed)
+      if ((resumes < max_resumes)); then
+        resumes=$((resumes + 1))
+        _breadcrumb "run ended on a SIGTERM from outside the run (rc=$rc) — auto-resuming (attempt $resumes/$max_resumes)"
+        _notify "🐛 Ralph $session ♻️" "SIGTERM from outside the run — auto-resuming ($resumes/$max_resumes)."
+        sleep "$resume_delay"
+        continue
+      fi
+      _breadcrumb "run ended on a SIGTERM from outside the run (rc=$rc) — needs attention$([[ $resumes -gt 0 ]] && echo " (already auto-resumed ${resumes}×)")"
+      _notify "🐛 Ralph $session 🚨" "Killed by a SIGTERM from outside the run — needs you. Reattach: tmux attach -t $session"
+      exit "$rc"
       ;;
     stall)
       _breadcrumb "STALL — needs attention (likely rate limit or silent bail)"

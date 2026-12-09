@@ -2579,3 +2579,117 @@ _assert_close_refused() {
   _run_guard_edit "$_close_line_open" "$_close_line_done"
   _assert_close_refused
 }
+
+# --- Cross-run process kills ---
+#
+# Several Ralph runs share one machine. A pkill whose pattern does not name
+# this worktree, or whose options trail the pattern (BSD pkill reads a
+# trailing `-n` as a second pattern), signals the other runs' processes.
+
+_assert_kill_refused() {
+  [ "$status" -eq 0 ]
+  echo "$output" | jq -e '.hookSpecificOutput.permissionDecision == "deny"'
+  echo "$output" | jq -e --arg want "$1" '.hookSpecificOutput.permissionDecisionReason | contains($want)'
+}
+
+_assert_kill_allowed() {
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "kill-guard: an option after the pkill pattern is refused" {
+  run _run_guard Bash 'pkill -f "node $PWD/dist/apps/api/main.js" -n'
+  _assert_kill_refused "'-n'"
+  echo "$output" | jq -e '.hookSpecificOutput.permissionDecisionReason | contains("before the pattern")'
+}
+
+@test "kill-guard: the trailing option is refused deep in a chain" {
+  run _run_guard Bash 'R=$PWD; for i in 1 2; do sleep 1; done; sleep 1; pkill -f "node $R/dist/apps/api/main.js" -n 2>/dev/null; pgrep -f "nocwd" >/dev/null && echo gone'
+  _assert_kill_refused "'-n'"
+}
+
+@test "kill-guard: options before a pattern under this worktree are allowed" {
+  run _run_guard Bash 'pkill -n -f "node $PWD/dist/apps/api/main.js"'
+  _assert_kill_allowed
+}
+
+@test "kill-guard: a variable assigned this worktree in the same command resolves" {
+  run _run_guard Bash 'R=$PWD; pkill -f "node $R/dist/apps/api/main.js" 2>/dev/null; echo done'
+  _assert_kill_allowed
+}
+
+@test "kill-guard: the literal worktree path and a signal argument are allowed" {
+  run _run_guard Bash "pkill -TERM -f \"$MOCK_WORKSPACE/dist/apps/api/main.js\""
+  _assert_kill_allowed
+}
+
+@test "kill-guard: a relative-path pattern is refused, naming the worktree" {
+  run _run_guard Bash 'sleep 1; pkill -f "node dist/apps/api/main.js"'
+  _assert_kill_refused "$MOCK_WORKSPACE/"
+}
+
+@test "kill-guard: a pattern that names no path is refused" {
+  run _run_guard Bash 'pgrep -f nocwd >/dev/null && pkill -f "exec env -u NODE_ENV"'
+  _assert_kill_refused "exec env -u NODE_ENV"
+}
+
+@test "kill-guard: a bare process name is refused" {
+  run _run_guard Bash 'pkill node'
+  _assert_kill_refused "node"
+}
+
+@test "kill-guard: the worktree path alone is refused (it matches this run's own driver)" {
+  run _run_guard Bash 'pkill -f "$PWD/"'
+  _assert_kill_refused "worktree"
+}
+
+@test "kill-guard: a sibling worktree sharing this one's path as a prefix is refused" {
+  run _run_guard Bash "pkill -f \"${MOCK_WORKSPACE}.other/dist/main.js\""
+  _assert_kill_refused "worktree"
+}
+
+@test "kill-guard: pkill scoped by parent pid or pidfile is allowed" {
+  run _run_guard Bash 'pkill -P 4242 node'
+  _assert_kill_allowed
+  run _run_guard Bash 'pkill -F "$S/api.pid"'
+  _assert_kill_allowed
+}
+
+@test "kill-guard: pkill with no pattern and no scope is refused" {
+  run _run_guard Bash 'pkill -U "$USER"'
+  _assert_kill_refused "worktree"
+}
+
+@test "kill-guard: killall is refused" {
+  run _run_guard Bash 'killall node'
+  _assert_kill_refused "killall"
+}
+
+@test "kill-guard: wrappers and sh -c scripts are judged" {
+  run _run_guard Bash 'sudo pkill -f node'
+  _assert_kill_refused "node"
+  run _run_guard Bash "bash -c 'pkill -f \"node dist/main.js\"'"
+  _assert_kill_refused "dist/main.js"
+}
+
+@test "kill-guard: a broad pgrep for inspection is allowed" {
+  run _run_guard Bash 'lsof -iTCP:10799 -sTCP:LISTEN -P -n | tail -1; pgrep -fl "dist/apps/api/main.js"'
+  _assert_kill_allowed
+}
+
+@test "kill-guard: an option after the pgrep pattern is refused" {
+  run _run_guard Bash 'pgrep -f "dist/apps/api/main.js" -n'
+  _assert_kill_refused "'-n'"
+}
+
+@test "kill-guard: a broad pgrep whose pids the command kills is refused" {
+  run _run_guard Bash 'kill $(pgrep -f "node dist/apps/api/main.js")'
+  _assert_kill_refused "dist/apps/api/main.js"
+  run _run_guard Bash 'pgrep -f "dist/main.js" | xargs kill'
+  _assert_kill_refused "dist/main.js"
+}
+
+@test "kill-guard: a mention of pkill is not an invocation" {
+  run _run_guard Bash 'grep -rn "pkill -f x -n" src; git commit -m "fix: stop calling pkill node"'
+  _assert_kill_allowed
+}
